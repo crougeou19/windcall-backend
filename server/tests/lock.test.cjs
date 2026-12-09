@@ -39,11 +39,17 @@ function harness(now, redis = new Map()) {
     }
     static now() { return clock.now; }
   }
-  const responses = { mlb: null, mlbByDate: new Map(), nfl: null };
+  const responses = { mlb: null, mlbByDate: new Map(), nfl: null, oddsScores: null, oddsPreseasonScores: null };
   const failures = { get: new Map(), set: new Map(), draft: null, official: null, grade: null };
   const writes = [];
   const operations = [];
   const mlbDates = [];
+  const oddsScoreCalls = [];
+  const env = {
+    UPSTASH_REDIS_REST_URL: "https://redis.test",
+    UPSTASH_REDIS_REST_TOKEN: "test",
+    ODDS_API_KEY: "test-odds-key",
+  };
   const logs = { allowErrors: false, errors: [] };
   const fetch = async (url, options = {}) => {
     const address = String(url);
@@ -141,8 +147,31 @@ function harness(now, redis = new Map()) {
       }
       return respond(responses.mlb ?? { dates: [] });
     }
-    if (address === "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard") {
+    if (address === "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard"
+      || address === "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?seasontype=2") {
+      if (responses.nfl instanceof Error) throw responses.nfl;
+      if (responses.nfl && typeof responses.nfl.status === "number" && responses.nfl.ok === false) {
+        return { ok: false, status: responses.nfl.status, json: async () => responses.nfl.body ?? {} };
+      }
       return respond(responses.nfl ?? { events: [] });
+    }
+    if (address.startsWith("https://api.the-odds-api.com/v4/sports/americanfootball_nfl/scores/")) {
+      oddsScoreCalls.push(address);
+      const r = responses.oddsScores;
+      if (r instanceof Error) throw r;
+      if (r && typeof r.status === "number" && r.ok === false) {
+        return { ok: false, status: r.status, json: async () => r.body ?? {} };
+      }
+      return respond(r ?? []);
+    }
+    if (address.startsWith("https://api.the-odds-api.com/v4/sports/americanfootball_nfl_preseason/scores/")) {
+      oddsScoreCalls.push(address);
+      const r = responses.oddsPreseasonScores;
+      if (r instanceof Error) throw r;
+      if (r && typeof r.status === "number" && r.ok === false) {
+        return { ok: false, status: r.status, json: async () => r.body ?? {} };
+      }
+      return respond(r ?? []);
     }
     throw new Error(`Unexpected network request: ${address}`);
   };
@@ -155,13 +184,24 @@ function harness(now, redis = new Map()) {
         if (!logs.allowErrors) throw new Error(args.join(" "));
       },
     },
-    process: { env: { UPSTASH_REDIS_REST_URL: "https://redis.test", UPSTASH_REDIS_REST_TOKEN: "test" } },
+    process: { env },
   });
   vm.runInContext(instrumented, context, { filename: sourcePath });
   const api = context.backendUnderTest;
   return {
-    api, redis, responses, failures, writes, operations, mlbDates, logs,
+    api, redis, responses, failures, writes, operations, mlbDates, oddsScoreCalls, env, logs,
     setTime(iso) { clock.now = Date.parse(iso); },
+    async routeResponse(route, query = {}) {
+      const layer = api.app._router.stack.find(item => item.route?.path === route);
+      assert.ok(layer, `${route} route must exist`);
+      let body;
+      let status = 200;
+      await layer.route.stack[0].handle({ query }, {
+        status(code) { status = code; return this; },
+        json(value) { body = value; },
+      });
+      return { status, body: JSON.parse(JSON.stringify(body)) };
+    },
     // Invoke the registered results handlers without opening a real network listener.
     async results(route) {
       const layer = api.app._router.stack.find(item => item.route?.path === route);
@@ -951,7 +991,7 @@ test("official NFL calendar groups Thursday, Sunday and Monday games and resets 
   };
   const put = (id, time, confidence, result, overrides = {}) => {
     const record = nflDraft(id, time, {
-      confidence, result, settled: true, isLocked: true, lockedAt: time, ...overrides,
+      confidence, result, actualScore: 42, settled: true, isLocked: true, lockedAt: time, ...overrides,
     });
     h.api.nfl().set(id, record);
   };
@@ -980,4 +1020,249 @@ test("official NFL calendar groups Thursday, Sunday and Monday games and resets 
   assert.equal(next.week.label, "Week 4");
   assert.deepEqual([next.week.wins, next.week.losses, next.week.pct], [0, 0, 0]);
   assert.deepEqual([next.season.wins, next.season.losses], [2, 2]);
+});
+
+test("NFL records still load from stored records when ESPN schedule returns HTTP 403", async () => {
+  const h = harness("2026-12-05T15:54:14Z");
+  h.responses.nfl = { ok: false, status: 403, body: { message: "Forbidden" } };
+  const put = (id, time, confidence, result) => {
+    const record = nflDraft(id, time, {
+      confidence, result, actualScore: 44, settled: true, isLocked: true, lockedAt: time,
+    });
+    h.api.nfl().set(id, record);
+  };
+  put("week-12", "2026-11-29T18:00:00Z", "HIGH", "WIN");
+  put("week-13", "2026-12-04T01:15:00Z", "MEDIUM", "LOSS");
+  put("prior-season", "2025-11-29T18:00:00Z", "HIGH", "WIN");
+
+  const { season, week, weeks, scheduleSource } = await h.nflRecords();
+  assert.equal(scheduleSource, "fallback");
+  assert.equal(season.year, 2026);
+  assert.deepEqual([season.wins, season.losses, season.pushes, season.pct], [1, 1, 0, 50]);
+  assert.equal(week.id, "2:13");
+  assert.equal(week.label, "Week 13");
+  assert.deepEqual([week.wins, week.losses, week.pushes], [0, 1, 0]);
+  assert.deepEqual(week.games.map(g => g.gameId), ["week-13"]);
+  assert.deepEqual(weeks.map(w => w.id), ["2:13", "2:12"]);
+});
+
+test("end-to-end NFL lock, settlement, /nfl-scores, and /nfl-records succeed via Odds API when ESPN returns 403", async () => {
+  const start = "2026-12-04T01:15:00Z";
+  const h = harness("2026-12-04T00:30:00Z");
+  const store = h.api.nfl();
+
+  // Create pregame drafts (including a shutout game and a push), lock at kickoff, verify immutability.
+  h.api.upsertPregameDraft(store, nflDraft("odds-win", start, {
+    homeTeam: "Detroit Lions", awayTeam: "Green Bay Packers",
+    predictedPlay: "OVER", total: 46.5, confidence: "HIGH",
+  }));
+  h.api.upsertPregameDraft(store, nflDraft("odds-push", start, {
+    homeTeam: "Buffalo Bills", awayTeam: "Miami Dolphins",
+    predictedPlay: "UNDER", total: 44, confidence: "MEDIUM",
+  }));
+  h.api.upsertPregameDraft(store, nflDraft("odds-shutout", start, {
+    homeTeam: "Chicago Bears", awayTeam: "New York Jets",
+    predictedPlay: "UNDER", total: 35.5, confidence: "LOW",
+  }));
+  h.setTime(start);
+  await h.api.lockDuePredictions();
+  assert.equal(store.get("odds-win").isLocked, true);
+  assert.equal(Date.parse(store.get("odds-win").lockedAt), Date.parse(start));
+  // Post-kickoff draft mutation must be rejected.
+  assert.equal(
+    h.api.upsertPregameDraft(store, nflDraft("odds-win", start, {
+      homeTeam: "Detroit Lions", awayTeam: "Green Bay Packers",
+      predictedPlay: "UNDER", total: 30.5,
+    })),
+    false,
+  );
+
+  // ESPN returns HTTP 403 across all endpoints; Odds API supplies completed scores.
+  h.responses.nfl = { ok: false, status: 403, body: { message: "Forbidden" } };
+  h.responses.oddsScores = [
+    {
+      id: "odds-win",
+      sport_key: "americanfootball_nfl",
+      commence_time: start,
+      completed: true,
+      home_team: "Detroit Lions",
+      away_team: "Green Bay Packers",
+      scores: [
+        { name: "Detroit Lions", score: "34" },
+        { name: "Green Bay Packers", score: "31" },
+      ],
+    },
+    {
+      id: "odds-push",
+      sport_key: "americanfootball_nfl",
+      commence_time: start,
+      completed: true,
+      home_team: "Buffalo Bills",
+      away_team: "Miami Dolphins",
+      scores: [
+        { name: "Buffalo Bills", score: "24" },
+        { name: "Miami Dolphins", score: "20" },
+      ],
+    },
+    {
+      id: "odds-shutout",
+      sport_key: "americanfootball_nfl",
+      commence_time: start,
+      completed: true,
+      home_team: "Chicago Bears",
+      away_team: "New York Jets",
+      scores: [
+        { name: "Chicago Bears", score: "0" },
+        { name: "New York Jets", score: "0" },
+      ],
+    },
+  ];
+
+  h.setTime("2026-12-05T06:00:00Z");
+  await h.api.settleNFLPredictions();
+
+  assert.equal(store.get("odds-win").settled, true);
+  assert.equal(store.get("odds-win").actualScore, 65);
+  assert.equal(store.get("odds-win").result, "WIN");
+  assert.equal(store.get("odds-push").actualScore, 44);
+  assert.equal(store.get("odds-push").result, "PUSH");
+  assert.equal(store.get("odds-shutout").actualScore, 0);
+  assert.equal(store.get("odds-shutout").result, "WIN");
+  assert.equal(h.api.stats().nflSeasonWins, 2);
+  assert.equal(h.api.stats().nflSeasonLosses, 0);
+  assert.equal(h.api.stats().nflSeasonPushes, 1);
+
+  // Idempotency: re-running settlement must not double-count, write Redis again, or burn Odds API quota.
+  const writesAfterFirst = h.writes.length;
+  const oddsCallsAfterFirst = h.oddsScoreCalls.length;
+  await h.api.settleNFLPredictions();
+  assert.equal(h.api.stats().nflSeasonWins, 2);
+  assert.equal(h.api.stats().nflSeasonPushes, 1);
+  assert.equal(h.writes.length, writesAfterFirst);
+  assert.equal(h.oddsScoreCalls.length, oddsCallsAfterFirst);
+
+  // /nfl-scores succeeds via Odds API fallback and caches for 15 minutes.
+  const scoresRes1 = await h.routeResponse("/nfl-scores");
+  assert.equal(scoresRes1.status, 200);
+  assert.equal(scoresRes1.body.success, true);
+  assert.equal(scoresRes1.body.source, "odds-api");
+  assert.equal(scoresRes1.body.games.length, 3);
+  const callsAfterScores1 = h.oddsScoreCalls.length;
+  const scoresRes2 = await h.routeResponse("/nfl-scores");
+  assert.equal(scoresRes2.status, 200);
+  assert.equal(h.oddsScoreCalls.length, callsAfterScores1);
+
+  // /nfl-records reflects the newly settled games under ESPN 403.
+  const recordsRes = await h.nflRecords();
+  assert.equal(recordsRes.scheduleSource, "fallback");
+  assert.equal(recordsRes.week.id, "2:13");
+  assert.deepEqual([recordsRes.week.wins, recordsRes.week.losses, recordsRes.week.pushes, recordsRes.week.pct], [2, 0, 1, 100]);
+  assert.equal(recordsRes.week.games.length, 3);
+});
+
+test("missing, invalid, or non-final scores never settle NFL picks (ESPN or Odds API)", async () => {
+  const start = "2026-12-04T01:15:00Z";
+  const h = harness("2026-12-04T00:30:00Z");
+  const store = h.api.nfl();
+
+  const lockedIds = [
+    ["espn-missing", "Team A", "Team B"],
+    ["espn-blank", "Team C", "Team D"],
+    ["odds-incomplete", "Team E", "Team F"],
+    ["odds-null-scores", "Team G", "Team H"],
+    ["odds-missing-away", "Team I", "Team J"],
+    ["odds-bad-score", "Team K", "Team L"],
+  ];
+  for (const [id, homeTeam, awayTeam] of lockedIds) {
+    h.api.upsertPregameDraft(store, nflDraft(id, start, {
+      homeTeam, awayTeam, predictedPlay: "UNDER", total: 45.5, confidence: "HIGH",
+    }));
+  }
+  // Unlocked draft must also never settle even with a valid final score.
+  h.api.upsertPregameDraft(store, nflDraft("unlocked-valid", "2026-12-06T18:00:00Z", {
+    homeTeam: "Kansas City Chiefs", awayTeam: "Los Angeles Chargers",
+    predictedPlay: "OVER", total: 44.5, confidence: "HIGH",
+  }));
+
+  h.setTime(start);
+  await h.api.lockDuePredictions();
+  assert.equal(store.get("unlocked-valid").isLocked, false);
+
+  // Case A: ESPN returns 200 with missing / blank / non-numeric scores.
+  h.responses.nfl = {
+    events: [
+      {
+        id: "e1", date: start,
+        competitions: [{
+          status: { type: { name: "STATUS_FINAL" } },
+          competitors: [
+            { homeAway: "home", team: { displayName: "Team A" }, score: undefined },
+            { homeAway: "away", team: { displayName: "Team B" }, score: "21" },
+          ],
+        }],
+      },
+      {
+        id: "e2", date: start,
+        competitions: [{
+          status: { type: { name: "STATUS_FINAL" } },
+          competitors: [
+            { homeAway: "home", team: { displayName: "Team C" }, score: "" },
+            { homeAway: "away", team: { displayName: "Team D" }, score: "NaN" },
+          ],
+        }],
+      },
+    ],
+  };
+  h.setTime("2026-12-05T06:00:00Z");
+  await h.api.settleNFLPredictions();
+  assert.equal(store.get("espn-missing").settled, false);
+  assert.equal(store.get("espn-blank").settled, false);
+
+  // Case B: ESPN returns 403 and Odds API has incomplete / malformed / unlocked entries.
+  h.responses.nfl = { ok: false, status: 403, body: { message: "Forbidden" } };
+  h.responses.oddsScores = [
+    {
+      id: "odds-incomplete", commence_time: start, completed: false,
+      home_team: "Team E", away_team: "Team F",
+      scores: [{ name: "Team E", score: "21" }, { name: "Team F", score: "14" }],
+    },
+    {
+      id: "odds-null-scores", commence_time: start, completed: true,
+      home_team: "Team G", away_team: "Team H", scores: null,
+    },
+    {
+      id: "odds-missing-away", commence_time: start, completed: true,
+      home_team: "Team I", away_team: "Team J",
+      scores: [{ name: "Team I", score: "24" }],
+    },
+    {
+      id: "odds-bad-score", commence_time: start, completed: true,
+      home_team: "Team K", away_team: "Team L",
+      scores: [{ name: "Team K", score: "-3" }, { name: "Team L", score: "17" }],
+    },
+    {
+      id: "unlocked-valid", commence_time: "2026-12-06T18:00:00Z", completed: true,
+      home_team: "Kansas City Chiefs", away_team: "Los Angeles Chargers",
+      scores: [{ name: "Kansas City Chiefs", score: "28" }, { name: "Los Angeles Chargers", score: "24" }],
+    },
+  ];
+  await h.api.settleNFLPredictions();
+
+  for (const [id] of lockedIds) {
+    assert.equal(store.get(id).settled, false, `${id} must remain unsettled`);
+    assert.equal(store.get(id).result, undefined);
+    assert.equal(store.get(id).actualScore, undefined);
+  }
+  assert.equal(store.get("unlocked-valid").settled, false);
+  assert.deepEqual(
+    [h.api.stats().nflSeasonWins, h.api.stats().nflSeasonLosses, h.api.stats().nflSeasonPushes],
+    [0, 0, 0],
+  );
+
+  // Case C: Both ESPN (403) and Odds API (500) fail -> /nfl-scores returns 502 cleanly, no settlement.
+  h.responses.oddsScores = { ok: false, status: 500, body: { error: "down" } };
+  h.responses.oddsPreseasonScores = { ok: false, status: 500, body: { error: "down" } };
+  const failScores = await h.routeResponse("/nfl-scores");
+  assert.equal(failScores.status, 502);
+  assert.equal(failScores.body.success, false);
 });

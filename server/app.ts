@@ -646,39 +646,254 @@ async function settlePredictions() {
   }
 }
 
+type FinalNFLScore = {
+  gameId: string;
+  oddsGameId?: string;
+  homeTeam: string;
+  homeAbbr: string;
+  awayTeam: string;
+  awayAbbr: string;
+  homeScore: number;
+  awayScore: number;
+  date: string;
+  week: number | null;
+  season: number | null;
+};
+
+type NFLScoresResult = {
+  source: "espn" | "odds-api";
+  week: number | null;
+  season: number | null;
+  games: FinalNFLScore[];
+};
+
+const NFL_SCORES_FALLBACK_CACHE_MS = 15 * 60 * 1000;
+let cachedFallbackNflScores: NFLScoresResult | null = null;
+let cachedFallbackNflScoresAt = 0;
+
+function parseFinalScoreValue(raw: unknown): number | null {
+  if (typeof raw === "number") {
+    return Number.isInteger(raw) && raw >= 0 ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+  }
+  return null;
+}
+
+function parseEspnFinalScores(data: any): FinalNFLScore[] {
+  const events = Array.isArray(data?.events) ? data.events : [];
+  const finals: FinalNFLScore[] = [];
+  for (const event of events) {
+    const competition = event?.competitions?.[0];
+    if (competition?.status?.type?.name !== "STATUS_FINAL") continue;
+    const competitors = Array.isArray(competition?.competitors) ? competition.competitors : [];
+    const home = competitors.find((c: any) => c?.homeAway === "home");
+    const away = competitors.find((c: any) => c?.homeAway === "away");
+    const homeTeam = typeof home?.team?.displayName === "string" ? home.team.displayName.trim() : "";
+    const awayTeam = typeof away?.team?.displayName === "string" ? away.team.displayName.trim() : "";
+    const homeScore = parseFinalScoreValue(home?.score);
+    const awayScore = parseFinalScoreValue(away?.score);
+    if (!homeTeam || !awayTeam || homeScore === null || awayScore === null) continue;
+    if (!event?.date || !Number.isFinite(Date.parse(event.date))) continue;
+    finals.push({
+      gameId: String(event.id ?? ""),
+      homeTeam,
+      homeAbbr: typeof home?.team?.abbreviation === "string" ? home.team.abbreviation : "",
+      awayTeam,
+      awayAbbr: typeof away?.team?.abbreviation === "string" ? away.team.abbreviation : "",
+      homeScore,
+      awayScore,
+      date: event.date,
+      week: typeof data?.week?.number === "number" ? data.week.number : null,
+      season: typeof data?.season?.year === "number" ? data.season.year : null,
+    });
+  }
+  return finals;
+}
+
+function parseOddsApiFinalScores(events: any[]): FinalNFLScore[] {
+  if (!Array.isArray(events)) return [];
+  const finals: FinalNFLScore[] = [];
+  for (const event of events) {
+    if (event?.completed !== true) continue;
+    const homeTeam = typeof event?.home_team === "string" ? event.home_team.trim() : "";
+    const awayTeam = typeof event?.away_team === "string" ? event.away_team.trim() : "";
+    if (!homeTeam || !awayTeam || homeTeam === awayTeam) continue;
+    if (!event?.commence_time || !Number.isFinite(Date.parse(event.commence_time))) continue;
+    if (!Array.isArray(event?.scores) || event.scores.length < 2) continue;
+
+    const homeEntries = event.scores.filter((s: any) => s?.name === homeTeam);
+    const awayEntries = event.scores.filter((s: any) => s?.name === awayTeam);
+    if (homeEntries.length !== 1 || awayEntries.length !== 1) continue;
+
+    const homeScore = parseFinalScoreValue(homeEntries[0]?.score);
+    const awayScore = parseFinalScoreValue(awayEntries[0]?.score);
+    if (homeScore === null || awayScore === null) continue;
+
+    const commenceDate = new Date(event.commence_time);
+    const seasonYear = commenceDate.getUTCMonth() < 7
+      ? commenceDate.getUTCFullYear() - 1
+      : commenceDate.getUTCFullYear();
+    const id = typeof event.id === "string" ? event.id : "";
+    finals.push({
+      gameId: id,
+      oddsGameId: id || undefined,
+      homeTeam,
+      homeAbbr: "",
+      awayTeam,
+      awayAbbr: "",
+      homeScore,
+      awayScore,
+      date: event.commence_time,
+      week: null,
+      season: seasonYear,
+    });
+  }
+  return finals;
+}
+
+async function fetchOddsApiFinalNFLScores(now: number, useCache: boolean): Promise<NFLScoresResult | null> {
+  if (useCache && cachedFallbackNflScores && now >= cachedFallbackNflScoresAt && now - cachedFallbackNflScoresAt < NFL_SCORES_FALLBACK_CACHE_MS) {
+    return cachedFallbackNflScores;
+  }
+  const oddsKey = process.env.ODDS_API_KEY;
+  if (!oddsKey) {
+    console.log("Odds API NFL scores fallback skipped: ODDS_API_KEY is not configured");
+    return null;
+  }
+  const fetchOptions: RequestInit = {
+    headers: { Accept: "application/json" },
+  };
+  if (typeof AbortSignal !== "undefined" && typeof (AbortSignal as any).timeout === "function") {
+    fetchOptions.signal = (AbortSignal as any).timeout(8000);
+  }
+  const [regularResult, preseasonResult] = await Promise.allSettled([
+    fetch(`https://api.the-odds-api.com/v4/sports/americanfootball_nfl/scores/?apiKey=${oddsKey}&daysFrom=3`, fetchOptions),
+    fetch(`https://api.the-odds-api.com/v4/sports/americanfootball_nfl_preseason/scores/?apiKey=${oddsKey}&daysFrom=3`, fetchOptions),
+  ]);
+
+  let anyOk = false;
+  const rawEvents: any[] = [];
+  for (const settled of [regularResult, preseasonResult]) {
+    if (settled.status !== "fulfilled" || !settled.value.ok) continue;
+    const payload = await settled.value.json();
+    if (Array.isArray(payload)) {
+      anyOk = true;
+      rawEvents.push(...payload);
+    }
+  }
+  if (!anyOk) return null;
+
+  const seen = new Set<string>();
+  const games = parseOddsApiFinalScores(rawEvents).filter(game => {
+    const key = game.gameId || `${game.date}:${game.homeTeam}:${game.awayTeam}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const nowDate = new Date(now);
+  const seasonYear = nowDate.getUTCMonth() < 7
+    ? nowDate.getUTCFullYear() - 1
+    : nowDate.getUTCFullYear();
+  const result: NFLScoresResult = {
+    source: "odds-api",
+    week: null,
+    season: games[0]?.season ?? seasonYear,
+    games,
+  };
+  if (useCache) {
+    cachedFallbackNflScores = result;
+    cachedFallbackNflScoresAt = now;
+  }
+  return result;
+}
+
+async function fetchFinalNFLScores(
+  espnUrl: string,
+  options: { allowOddsFallback: boolean; useFallbackCache: boolean },
+): Promise<NFLScoresResult | null> {
+  try {
+    const fetchOptions: RequestInit = {
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "Mozilla/5.0 (compatible; WindCall/1.0)",
+      },
+    };
+    if (typeof AbortSignal !== "undefined" && typeof (AbortSignal as any).timeout === "function") {
+      fetchOptions.signal = (AbortSignal as any).timeout(8000);
+    }
+    const res = await fetch(espnUrl, fetchOptions);
+    if (!res.ok) throw new Error(`ESPN API error: ${res.status}`);
+    const data = await res.json() as any;
+    if (!data || typeof data !== "object") throw new Error("ESPN API returned invalid payload");
+    return {
+      source: "espn",
+      week: typeof data.week?.number === "number" ? data.week.number : null,
+      season: typeof data.season?.year === "number" ? data.season.year : null,
+      games: parseEspnFinalScores(data),
+    };
+  } catch (err: any) {
+    console.log(`ESPN NFL scores unavailable (${err?.message ?? err})`);
+    if (!options.allowOddsFallback) return null;
+    try {
+      return await fetchOddsApiFinalNFLScores(Date.now(), options.useFallbackCache);
+    } catch (fallbackErr: any) {
+      console.log(`Odds API NFL scores fallback failed (${fallbackErr?.message ?? fallbackErr})`);
+      return null;
+    }
+  }
+}
+
 async function settleNFLPredictions() {
   try {
     console.log("Settling NFL predictions...");
-    const res = await fetch("https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard");
-    if (!res.ok) return;
-    const data = await res.json() as any;
-    const events = data.events || [];
+    const hasUnsettledLocked = Array.from(nflPredictionStore.values()).some(
+      record => record.isLocked === true && Boolean(record.lockedAt) && !record.settled,
+    );
+    if (!hasUnsettledLocked) return;
+
+    const scoresResult = await fetchFinalNFLScores(
+      "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard",
+      { allowOddsFallback: true, useFallbackCache: false },
+    );
+    if (!scoresResult) return;
+
     let anySettled = false;
-    for (const event of events) {
-      const competition = event.competitions?.[0];
-      if (competition?.status?.type?.name !== "STATUS_FINAL") continue;
-      const home = competition.competitors?.find((c: any) => c.homeAway === "home");
-      const away = competition.competitors?.find((c: any) => c.homeAway === "away");
-      const homeTeam = home?.team?.displayName;
-      const awayTeam = away?.team?.displayName;
-      const homeScore = parseInt(home?.score ?? "0");
-      const awayScore = parseInt(away?.score ?? "0");
-      const totalScore = homeScore + awayScore;
-      const eventDate = new Date(event.date).toISOString().split("T")[0];
-      const match = findPredictionForMatch(
-        nflPredictionStore,
-        eventDate,
-        homeTeam,
-        awayTeam,
-        event.date,
-      );
+    for (const game of scoresResult.games) {
+      const totalScore = game.homeScore + game.awayScore;
+      const eventDate = new Date(game.date).toISOString().split("T")[0];
+      let match: [string, NFLPredictionRecord] | undefined;
+      if (game.oddsGameId) {
+        const direct = nflPredictionStore.get(game.oddsGameId);
+        if (direct && direct.homeTeam === game.homeTeam && direct.awayTeam === game.awayTeam) {
+          match = [game.oddsGameId, direct];
+        }
+      }
+      if (!match) {
+        match = findPredictionForMatch(
+          nflPredictionStore,
+          eventDate,
+          game.homeTeam,
+          game.awayTeam,
+          game.date,
+        );
+      }
       if (!match) continue;
       const [gameId, record] = match;
-      if (record.settled || !record.isLocked) continue;
+      if (record.settled || !record.isLocked || !record.lockedAt) continue;
+
       let result: "WIN" | "LOSS" | "PUSH" = "PUSH";
-      if (record.predictedPlay === "OVER") result = totalScore > record.total ? "WIN" : totalScore < record.total ? "LOSS" : "PUSH";
-      else if (record.predictedPlay === "UNDER") result = totalScore < record.total ? "WIN" : totalScore > record.total ? "LOSS" : "PUSH";
-      else {
+      if (record.predictedPlay === "OVER") {
+        if (!Number.isFinite(record.total)) continue;
+        result = totalScore > record.total ? "WIN" : totalScore < record.total ? "LOSS" : "PUSH";
+      } else if (record.predictedPlay === "UNDER") {
+        if (!Number.isFinite(record.total)) continue;
+        result = totalScore < record.total ? "WIN" : totalScore > record.total ? "LOSS" : "PUSH";
+      } else {
         record.settled = true;
         nflPredictionStore.set(gameId, record);
         anySettled = true;
@@ -692,7 +907,7 @@ async function settleNFLPredictions() {
       if (result === "WIN") nflSeasonWins++;
       else if (result === "LOSS") nflSeasonLosses++;
       else nflSeasonPushes++;
-      console.log(`✅ NFL Settled: ${record.awayTeam} @ ${record.homeTeam} — ${record.predictedPlay} ${record.total} — Actual: ${totalScore} — ${result}`);
+      console.log(`✅ NFL Settled (${scoresResult.source}): ${record.awayTeam} @ ${record.homeTeam} — ${record.predictedPlay} ${record.total} — Actual: ${totalScore} — ${result}`);
     }
     if (anySettled) await saveToRedis("NFL");
   } catch (err: any) {
@@ -1472,21 +1687,186 @@ function nflRecordSummary(records: NFLPredictionRecord[]): NFLRecordSummary {
   return summary;
 }
 
+// Display only complete authoritative rows. Never reconstruct a pick or grade.
+function nflHistoryRow(record: NFLPredictionRecord, now: number): boolean {
+  const kickoff = Date.parse(record.commenceTime ?? "");
+  return record.isLocked === true && record.settled === true
+    && Number.isFinite(kickoff) && kickoff <= now
+    && Date.parse(record.lockedAt ?? "") === kickoff
+    && typeof record.gameId === "string" && record.gameId.length > 0
+    && Boolean(record.homeTeam && record.awayTeam)
+    && (record.predictedPlay === "OVER" || record.predictedPlay === "UNDER")
+    && ["HIGH", "MEDIUM", "LOW"].includes(record.confidence)
+    && ["WIN", "LOSS", "PUSH"].includes(record.result ?? "")
+    && Number.isFinite(record.total)
+    && Number.isInteger(record.actualScore) && record.actualScore! >= 0;
+}
+
+type NFLCalendarEntry = {
+  value: string;
+  label: string;
+  startDate: string;
+  endDate: string;
+};
+
+type NFLCalendarPhase = {
+  value: string;
+  label: string;
+  startDate: string;
+  endDate: string;
+  entries?: NFLCalendarEntry[];
+};
+
+type NFLScheduleCalendar = {
+  seasonYear: number;
+  calendars: NFLCalendarPhase[];
+};
+
+const NFL_CALENDAR_CACHE_MS = 6 * 60 * 60 * 1000;
+let cachedNflCalendar: NFLScheduleCalendar | null = null;
+let cachedNflCalendarAt = 0;
+
+function isUsDstUtcDay(year: number, month0: number, day: number): boolean {
+  const mar1Dow = new Date(Date.UTC(year, 2, 1)).getUTCDay();
+  const dstStartDay = 8 + ((7 - mar1Dow) % 7);
+  const nov1Dow = new Date(Date.UTC(year, 10, 1)).getUTCDay();
+  const dstEndDay = 1 + ((7 - nov1Dow) % 7);
+  const current = Date.UTC(year, month0, day);
+  return current >= Date.UTC(year, 2, dstStartDay) && current < Date.UTC(year, 10, dstEndDay);
+}
+
+function pacificMidnightUtcMs(utcDayMs: number): number {
+  const d = new Date(utcDayMs);
+  const offsetHours = isUsDstUtcDay(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) ? 7 : 8;
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), offsetHours, 0, 0, 0);
+}
+
+function formatEspnIsoMinute(ms: number): string {
+  return `${new Date(ms).toISOString().slice(0, 16)}Z`;
+}
+
+// Deterministic NFL season calendar fallback used only when ESPN's schedule endpoint is
+// unreachable (e.g. HTTP 403/5xx or network error) and no cached ESPN calendar exists.
+function buildFallbackNflCalendar(nowMs: number): NFLScheduleCalendar {
+  const nowDate = new Date(nowMs);
+  const seasonYear = nowDate.getUTCMonth() < 7
+    ? nowDate.getUTCFullYear() - 1
+    : nowDate.getUTCFullYear();
+  const sep1Dow = new Date(Date.UTC(seasonYear, 8, 1)).getUTCDay();
+  const laborDayMs = Date.UTC(seasonYear, 8, 1 + ((1 - sep1Dow + 7) % 7));
+  const DAY = 24 * 60 * 60 * 1000;
+
+  const makeEntry = (value: string, label: string, startDayMs: number, endDayMs: number): NFLCalendarEntry => ({
+    value,
+    label,
+    startDate: formatEspnIsoMinute(pacificMidnightUtcMs(startDayMs)),
+    endDate: formatEspnIsoMinute(pacificMidnightUtcMs(endDayMs) - 60_000),
+  });
+
+  const preseasonEntries: NFLCalendarEntry[] = [
+    makeEntry("1", "Hall of Fame Weekend", laborDayMs - 32 * DAY, laborDayMs - 25 * DAY),
+    makeEntry("2", "Preseason Week 1", laborDayMs - 25 * DAY, laborDayMs - 18 * DAY),
+    makeEntry("3", "Preseason Week 2", laborDayMs - 18 * DAY, laborDayMs - 11 * DAY),
+    makeEntry("4", "Preseason Week 3", laborDayMs - 11 * DAY, laborDayMs - 1 * DAY),
+  ];
+
+  const regularEntries: NFLCalendarEntry[] = [
+    makeEntry("1", "Week 1", laborDayMs - 1 * DAY, laborDayMs + 9 * DAY),
+  ];
+  for (let week = 2; week <= 18; week++) {
+    const startDay = laborDayMs + (9 + (week - 2) * 7) * DAY;
+    const endDay = startDay + 7 * DAY;
+    regularEntries.push(makeEntry(String(week), `Week ${week}`, startDay, endDay));
+  }
+
+  const postStartDay = laborDayMs + (9 + 17 * 7) * DAY;
+  const postseasonEntries: NFLCalendarEntry[] = [
+    makeEntry("1", "Wild Card", postStartDay, postStartDay + 7 * DAY),
+    makeEntry("2", "Divisional Round", postStartDay + 7 * DAY, postStartDay + 14 * DAY),
+    makeEntry("3", "Conference Championships", postStartDay + 14 * DAY, postStartDay + 21 * DAY),
+    makeEntry("4", "Super Bowl", postStartDay + 21 * DAY, postStartDay + 34 * DAY),
+  ];
+
+  return {
+    seasonYear,
+    calendars: [
+      {
+        value: "1",
+        label: "Preseason",
+        startDate: preseasonEntries[0].startDate,
+        endDate: preseasonEntries[preseasonEntries.length - 1].endDate,
+        entries: preseasonEntries,
+      },
+      {
+        value: "2",
+        label: "Regular Season",
+        startDate: regularEntries[0].startDate,
+        endDate: regularEntries[regularEntries.length - 1].endDate,
+        entries: regularEntries,
+      },
+      {
+        value: "3",
+        label: "Postseason",
+        startDate: postseasonEntries[0].startDate,
+        endDate: postseasonEntries[postseasonEntries.length - 1].endDate,
+        entries: postseasonEntries,
+      },
+    ],
+  };
+}
+
+function parseEspnNflCalendar(schedule: any): NFLScheduleCalendar | null {
+  const calendars = schedule?.leagues?.[0]?.calendar as NFLCalendarPhase[] | undefined;
+  const regular = calendars?.find(c => c?.value === "2");
+  if (!regular?.startDate || !Array.isArray(regular.entries)) return null;
+  const seasonYear = Number(schedule?.season?.year);
+  return {
+    seasonYear: Number.isFinite(seasonYear) ? seasonYear : new Date(regular.startDate).getUTCFullYear(),
+    calendars: calendars!,
+  };
+}
+
+async function resolveNflScheduleCalendar(now: number): Promise<{ calendar: NFLScheduleCalendar; source: "espn" | "cache" | "fallback" }> {
+  if (cachedNflCalendar && now >= cachedNflCalendarAt && now - cachedNflCalendarAt < NFL_CALENDAR_CACHE_MS) {
+    return { calendar: cachedNflCalendar, source: "cache" };
+  }
+  try {
+    const fetchOptions: RequestInit = {
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "Mozilla/5.0 (compatible; WindCall/1.0)",
+      },
+    };
+    if (typeof AbortSignal !== "undefined" && typeof (AbortSignal as any).timeout === "function") {
+      fetchOptions.signal = (AbortSignal as any).timeout(8000);
+    }
+    const response = await fetch("https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard", fetchOptions);
+    if (!response.ok) throw new Error(`NFL schedule unavailable: ${response.status}`);
+    const parsed = parseEspnNflCalendar(await response.json());
+    if (!parsed) throw new Error("NFL regular season calendar is unavailable");
+    cachedNflCalendar = parsed;
+    cachedNflCalendarAt = now;
+    return { calendar: parsed, source: "espn" };
+  } catch (err: any) {
+    const fallbackSource = cachedNflCalendar ? "cache" : "fallback";
+    console.log(`NFL schedule fetch unavailable (${err?.message ?? err}); using ${fallbackSource} calendar`);
+    if (cachedNflCalendar) {
+      return { calendar: cachedNflCalendar, source: "cache" };
+    }
+    return { calendar: buildFallbackNflCalendar(now), source: "fallback" };
+  }
+}
+
 app.get("/nfl-records", async (req, res) => {
   try {
-    const response = await fetch("https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard");
-    if (!response.ok) throw new Error(`NFL schedule unavailable: ${response.status}`);
-    const schedule = await response.json() as any;
-    const calendars = schedule.leagues?.[0]?.calendar as any[] | undefined;
-    const regular = calendars?.find(c => c.value === "2");
-    if (!regular?.startDate || !Array.isArray(regular.entries)) {
-      throw new Error("NFL regular season calendar is unavailable");
-    }
     const now = Date.now();
+    const { calendar, source } = await resolveNflScheduleCalendar(now);
+    const calendars = calendar.calendars;
+    const regular = calendars.find(c => c.value === "2")!;
     const seasonStart = new Date(regular.startDate).getTime();
-    const activeCalendar = calendars?.find(c => Array.isArray(c.entries) &&
+    const activeCalendar = calendars.find(c => Array.isArray(c.entries) &&
       now >= new Date(c.startDate).getTime() && now < new Date(c.endDate).getTime() + 60_000);
-    const activeWeek = activeCalendar?.entries.find((entry: any) =>
+    const activeWeek = activeCalendar?.entries?.find((entry: any) =>
       now >= new Date(entry.startDate).getTime() && now < new Date(entry.endDate).getTime() + 60_000);
     const eligible = Array.from(nflPredictionStore.values()).filter(record => {
       const kickoff = new Date(record.commenceTime ?? "").getTime();
@@ -1495,18 +1875,55 @@ app.get("/nfl-records", async (req, res) => {
         && Number.isFinite(kickoff) && kickoff >= seasonStart && kickoff <= now;
     });
     const season = nflRecordSummary(eligible);
-    const week = activeWeek ? {
-      label: activeWeek.label as string,
-      number: Number(activeWeek.value),
-      start: activeWeek.startDate as string,
-      end: activeWeek.endDate as string,
-      ...nflRecordSummary(eligible.filter(record => {
-        const kickoff = new Date(record.commenceTime!).getTime();
-        return kickoff >= new Date(activeWeek.startDate).getTime()
-          && kickoff < new Date(activeWeek.endDate).getTime() + 60_000;
+    // Season intentionally retains its existing eligibility and aggregation.
+    // Week counts and rows share exactly one stricter, displayable record set.
+    const history = Array.from(nflPredictionStore.values()).filter(record => nflHistoryRow(record, now));
+    const weeks = calendars.flatMap(phase =>
+      (Array.isArray(phase.entries) ? phase.entries : []).map((entry: any) => {
+        const start = Date.parse(entry.startDate);
+        const end = Date.parse(entry.endDate) + 60_000;
+        const games = history.filter(record => {
+          const kickoff = Date.parse(record.commenceTime!);
+          return kickoff >= start && kickoff < end;
+        }).sort((a, b) => Date.parse(a.commenceTime!) - Date.parse(b.commenceTime!)
+          || a.gameId.localeCompare(b.gameId));
+        const isCurrent = phase === activeCalendar && entry === activeWeek;
+        return {
+          id: `${phase.value}:${entry.value}`,
+          label: phase.value === "2" ? entry.label : `${phase.label ?? phase.value} · ${entry.label}`,
+          number: Number(entry.value), start: entry.startDate, end: entry.endDate,
+          isCurrent, games,
+        };
+      }),
+    ).filter(week => week.isCurrent || week.games.length > 0)
+      .sort((a, b) => Date.parse(b.start) - Date.parse(a.start));
+    const requested = req.query?.week;
+    if (requested !== undefined && (typeof requested !== "string" || !weeks.some(week => week.id === requested))) {
+      res.status(400).json({ error: "NFL week is unavailable" });
+      return;
+    }
+    const selected = requested === undefined
+      ? weeks.find(week => week.isCurrent) ?? weeks[0]
+      : weeks.find(week => week.id === requested);
+    const week = selected ? {
+      id: selected.id, label: selected.label, number: selected.number,
+      start: selected.start, end: selected.end,
+      ...nflRecordSummary(selected.games),
+      games: selected.games.map(record => ({
+        gameId: record.gameId, date: record.date,
+        homeTeam: record.homeTeam, awayTeam: record.awayTeam,
+        commenceTime: record.commenceTime, isLocked: true,
+        lockedAt: record.lockedAt, lockRecordedAt: record.lockRecordedAt,
+        predictedPlay: record.predictedPlay, total: record.total,
+        confidence: record.confidence, settled: true,
+        actualScore: record.actualScore, result: record.result,
       })),
     } : null;
-    res.json({ season: { year: schedule.season?.year, ...season }, week });
+    res.json({
+      season: { year: calendar.seasonYear, ...season }, week,
+      weeks: weeks.map(({ games, ...entry }) => ({ ...entry, gameCount: games.length })),
+      scheduleSource: source,
+    });
   } catch (err: any) {
     console.error("NFL record summary error:", err);
     res.status(502).json({ error: "NFL record summary unavailable" });
@@ -1659,27 +2076,36 @@ app.get("/nfl-games", async (req, res) => {
 
 app.get("/nfl-scores", async (req, res) => {
   try {
-    const espnRes = await fetch("https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?seasontype=2");
-    if (!espnRes.ok) throw new Error(`ESPN API error: ${espnRes.status}`);
-    const data = await espnRes.json() as any;
-    const games = (data.events || []).map((event: any) => {
-      const competition = event.competitions?.[0];
-      const home = competition?.competitors?.find((c: any) => c.homeAway === "home");
-      const away = competition?.competitors?.find((c: any) => c.homeAway === "away");
-      const isFinal = competition?.status?.type?.name === "STATUS_FINAL";
-      return {
-        gameId: event.id, week: data.week?.number ?? null, season: data.season?.year ?? null,
-        homeTeam: home?.team?.displayName ?? "", homeAbbr: home?.team?.abbreviation ?? "",
-        awayTeam: away?.team?.displayName ?? "", awayAbbr: away?.team?.abbreviation ?? "",
-        homeScore: isFinal ? parseInt(home?.score ?? "0") : null,
-        awayScore: isFinal ? parseInt(away?.score ?? "0") : null,
-        homeWon: isFinal ? parseInt(home?.score ?? "0") > parseInt(away?.score ?? "0") : null,
-        awayWon: isFinal ? parseInt(away?.score ?? "0") > parseInt(home?.score ?? "0") : null,
-        status: isFinal ? "Final" : competition?.status?.type?.description ?? "Scheduled",
-        date: event.date,
-      };
-    }).filter((g: any) => g.status === "Final");
-    res.json({ success: true, week: data.week?.number, season: data.season?.year, games });
+    const scoresResult = await fetchFinalNFLScores(
+      "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?seasontype=2",
+      { allowOddsFallback: true, useFallbackCache: true },
+    );
+    if (!scoresResult) {
+      res.status(502).json({ success: false, error: "NFL scores unavailable" });
+      return;
+    }
+    const games = scoresResult.games.map(game => ({
+      gameId: game.gameId,
+      week: game.week,
+      season: game.season,
+      homeTeam: game.homeTeam,
+      homeAbbr: game.homeAbbr,
+      awayTeam: game.awayTeam,
+      awayAbbr: game.awayAbbr,
+      homeScore: game.homeScore,
+      awayScore: game.awayScore,
+      homeWon: game.homeScore > game.awayScore,
+      awayWon: game.awayScore > game.homeScore,
+      status: "Final",
+      date: game.date,
+    }));
+    res.json({
+      success: true,
+      source: scoresResult.source,
+      week: scoresResult.week,
+      season: scoresResult.season,
+      games,
+    });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
