@@ -634,6 +634,7 @@ test("another instance's cached /games response adopts a newly confirmed lock", 
 test("NFL changes before kickoff, freezes pick and spreads, survives restart, and rejects later updates", async () => {
   const start = "2026-09-23T20:00:00Z";
   const h = harness("2026-09-23T19:00:00Z");
+  await h.api.loadFromRedis();
   const store = h.api.nfl();
   h.api.upsertPregameDraft(store, nflDraft("nfl-1", start));
   h.setTime("2026-09-23T19:59:59Z");
@@ -682,6 +683,7 @@ test("MLB settlement and /results use the locked pick/line, not post-start chang
 test("NFL settlement and /nfl-results use the locked pick/line exactly once", async () => {
   const start = "2026-09-23T20:00:00Z";
   const h = harness("2026-09-23T19:00:00Z");
+  await h.api.loadFromRedis();
   const store = h.api.nfl();
   h.api.upsertPregameDraft(store, nflDraft("settle-nfl", start, { predictedPlay: "UNDER", total: 45.5, confidence: "HIGH" }));
   h.setTime(start);
@@ -801,7 +803,7 @@ test("a Redis season read failure cannot fall back or overwrite the stored seaso
   await assert.rejects(h.api.saveToRedis("MLB"), /Cannot save MLB season before a successful Redis load/);
   assert.equal(h.redis.get("season"), stored);
   assert.deepEqual(h.writes, []);
-  await h.api.saveToRedis("NFL");
+  await assert.rejects(h.api.saveToRedis("NFL"), /Cannot save NFL records before a successful Redis load/);
   assert.equal(h.redis.get("season"), stored);
   assert.equal(h.writes.includes("season"), false);
 });
@@ -1049,6 +1051,7 @@ test("NFL records still load from stored records when ESPN schedule returns HTTP
 test("end-to-end NFL lock, settlement, /nfl-scores, and /nfl-records succeed via Odds API when ESPN returns 403", async () => {
   const start = "2026-12-04T01:15:00Z";
   const h = harness("2026-12-04T00:30:00Z");
+  await h.api.loadFromRedis();
   const store = h.api.nfl();
 
   // Create pregame drafts (including a shutout game and a push), lock at kickoff, verify immutability.
@@ -1163,6 +1166,7 @@ test("end-to-end NFL lock, settlement, /nfl-scores, and /nfl-records succeed via
 test("missing, invalid, or non-final scores never settle NFL picks (ESPN or Odds API)", async () => {
   const start = "2026-12-04T01:15:00Z";
   const h = harness("2026-12-04T00:30:00Z");
+  await h.api.loadFromRedis();
   const store = h.api.nfl();
 
   const lockedIds = [
@@ -1265,4 +1269,87 @@ test("missing, invalid, or non-final scores never settle NFL picks (ESPN or Odds
   const failScores = await h.routeResponse("/nfl-scores");
   assert.equal(failScores.status, 502);
   assert.equal(failScores.body.success, false);
+});
+
+test("wrapped Upstash nfl_predictions and nfl_season unwrap cleanly on load and populate /nfl-results and /nfl-records", async () => {
+  const kickoff = "2026-11-29T18:00:00Z";
+  const wrappedPredictions = JSON.stringify({
+    value: JSON.stringify({
+      "wrapped-nfl-1": nflDraft("wrapped-nfl-1", kickoff, {
+        predictedPlay: "OVER", total: 44.5, confidence: "HIGH",
+        isLocked: true, lockedAt: kickoff, settled: true, actualScore: 51, result: "WIN",
+      }),
+    }),
+  });
+  const wrappedSeason = JSON.stringify({
+    value: JSON.stringify({ wins: 7, losses: 10, pushes: 0 }),
+  });
+  const h = harness("2026-12-09T12:00:00Z", new Map([
+    ["nfl_predictions", wrappedPredictions],
+    ["nfl_season", wrappedSeason],
+  ]));
+  h.responses.nfl = { ok: false, status: 403, body: { message: "Forbidden" } };
+
+  await h.api.loadFromRedis();
+  assert.equal(h.writes.length, 0);
+  assert.equal(h.api.nfl().size, 1);
+  assert.equal(h.api.nfl().get("wrapped-nfl-1").result, "WIN");
+  assert.deepEqual(
+    [h.api.stats().nflSeasonWins, h.api.stats().nflSeasonLosses, h.api.stats().nflSeasonPushes],
+    [7, 10, 0],
+  );
+
+  const nflResults = await h.results("/nfl-results");
+  assert.deepEqual(nflResults.season, { wins: 7, losses: 10, pushes: 0, total: 17, pct: 41 });
+
+  const records = await h.nflRecords();
+  assert.equal(records.scheduleSource, "fallback");
+  assert.equal(records.season.wins, 1);
+  assert.deepEqual(records.weeks.map(w => w.id), ["2:14", "2:12"]);
+  const week12 = await h.routeResponse("/nfl-records", { week: "2:12" });
+  assert.equal(week12.status, 200);
+  assert.deepEqual(week12.body.week.games.map(g => g.gameId), ["wrapped-nfl-1"]);
+  assert.equal(h.writes.length, 0);
+});
+
+test("malformed wrapped nfl_predictions or nfl_season fail closed and block NFL Redis writes", async () => {
+  const badPredictions = [
+    { value: "not JSON" },
+    { value: "null" },
+    { value: "[]" },
+    { value: 123 },
+  ];
+  for (const raw of badPredictions) {
+    const stored = JSON.stringify(raw);
+    const h = harness("2026-12-09T12:00:00Z", new Map([["nfl_predictions", stored]]));
+    await assert.rejects(h.api.loadFromRedis(), /Redis NFL predictions record is invalid/);
+    await assert.rejects(h.api.saveToRedis("NFL"), /Cannot save NFL records before a successful Redis load/);
+    assert.equal(h.redis.get("nfl_predictions"), stored);
+    assert.deepEqual(h.writes, []);
+  }
+
+  const badSeasons = [
+    { value: "not JSON" },
+    { value: "null" },
+    { value: JSON.stringify({ wins: "7", losses: 10 }) },
+    { value: JSON.stringify({ wins: -1, losses: 10 }) },
+    { value: JSON.stringify([7, 10, 0]) },
+    { value: JSON.stringify({ wins: 7, losses: 10 }), extra: true },
+  ];
+  for (const raw of badSeasons) {
+    const stored = JSON.stringify(raw);
+    const h = harness("2026-12-09T12:00:00Z", new Map([["nfl_season", stored]]));
+    await assert.rejects(h.api.loadFromRedis(), /Redis NFL season record is invalid/);
+    await assert.rejects(h.api.saveToRedis("NFL"), /Cannot save NFL records before a successful Redis load/);
+    assert.equal(h.redis.get("nfl_season"), stored);
+    assert.deepEqual(h.writes, []);
+  }
+
+  const stored = JSON.stringify({ value: JSON.stringify({ wins: 7, losses: 10, pushes: 0 }) });
+  const h = harness("2026-12-09T12:00:00Z", new Map([["nfl_season", stored]]));
+  h.failures.get.set("nfl_season", { body: { error: "unavailable" } });
+  await assert.rejects(h.api.loadFromRedis(), /Redis GET nfl_season failed: HTTP 503/);
+  await assert.rejects(h.api.saveToRedis("NFL"), /Cannot save NFL records before a successful Redis load/);
+  assert.equal(h.redis.get("nfl_season"), stored);
+  assert.deepEqual(h.writes, []);
 });

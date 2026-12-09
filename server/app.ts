@@ -166,6 +166,7 @@ let seasonWins = 0;
 let seasonLosses = 0;
 let seasonPushes = 0;
 let seasonReady = false;
+let nflReady = false;
 
 let nflPredictionStore: Map<string, NFLPredictionRecord> = new Map();
 let nflSeasonWins = 0;
@@ -385,6 +386,7 @@ async function lockDuePredictions(): Promise<void> {
 
 async function loadFromRedis() {
   seasonReady = false;
+  nflReady = false;
   console.log("Loading data from Redis...");
   const storedPredictions = await redisGet("predictions");
   let predictions = storedPredictions;
@@ -405,8 +407,47 @@ async function loadFromRedis() {
   }
   const storedSeason = await redisGet("season");
   let season = storedSeason;
-  const nflPredictions = await redisGet("nfl_predictions");
-  const nflSeason = await redisGet("nfl_season");
+  const storedNflPredictions = await redisGet("nfl_predictions");
+  let nflPredictions = storedNflPredictions;
+  if (storedNflPredictions !== null && typeof storedNflPredictions === "object" && !Array.isArray(storedNflPredictions)
+    && Object.keys(storedNflPredictions).length === 1
+    && Object.prototype.hasOwnProperty.call(storedNflPredictions, "value")) {
+    if (typeof storedNflPredictions.value !== "string") {
+      throw new Error("Redis NFL predictions record is invalid; refusing to replace it");
+    }
+    try {
+      nflPredictions = JSON.parse(storedNflPredictions.value);
+    } catch {
+      throw new Error("Redis NFL predictions record is invalid; refusing to replace it");
+    }
+  }
+  if (storedNflPredictions !== null && (
+    nflPredictions === null || typeof nflPredictions !== "object" || Array.isArray(nflPredictions)
+  )) {
+    throw new Error("Redis NFL predictions record is invalid; refusing to replace it");
+  }
+  const storedNflSeason = await redisGet("nfl_season");
+  let nflSeason = storedNflSeason;
+  if (storedNflSeason !== null && typeof storedNflSeason === "object" && !Array.isArray(storedNflSeason)
+    && Object.keys(storedNflSeason).length === 1
+    && Object.prototype.hasOwnProperty.call(storedNflSeason, "value")) {
+    if (typeof storedNflSeason.value !== "string") {
+      throw new Error("Redis NFL season record is invalid; refusing to replace it");
+    }
+    try {
+      nflSeason = JSON.parse(storedNflSeason.value);
+    } catch {
+      throw new Error("Redis NFL season record is invalid; refusing to replace it");
+    }
+  }
+  if (storedNflSeason !== null && (
+    nflSeason === null || typeof nflSeason !== "object" || Array.isArray(nflSeason)
+    || !Number.isSafeInteger(nflSeason.wins) || nflSeason.wins < 0
+    || !Number.isSafeInteger(nflSeason.losses) || nflSeason.losses < 0
+    || (nflSeason.pushes !== undefined && (!Number.isSafeInteger(nflSeason.pushes) || nflSeason.pushes < 0))
+  )) {
+    throw new Error("Redis NFL season record is invalid; refusing to replace it");
+  }
   // Earlier REST writes stored a JSON object with a single string-valued "value" field.
   if (storedSeason !== null && typeof storedSeason === "object" && !Array.isArray(storedSeason)
     && Object.keys(storedSeason).length === 1
@@ -443,19 +484,27 @@ async function loadFromRedis() {
     seasonPushes = 0;
     console.log("No season record exists in Redis; initializing new 0W-0L-0P season");
   }
-  if (nflPredictions) {
+  if (nflPredictions !== null) {
     nflPredictionStore = new Map(Object.entries(nflPredictions));
     console.log(`Loaded ${nflPredictionStore.size} NFL predictions from Redis`);
+  } else {
+    nflPredictionStore = new Map();
   }
-  if (nflSeason && typeof nflSeason.wins === "number") {
+  if (nflSeason !== null) {
     nflSeasonWins = nflSeason.wins;
-    nflSeasonLosses = nflSeason.losses ?? 0;
+    nflSeasonLosses = nflSeason.losses;
     nflSeasonPushes = nflSeason.pushes ?? 0;
     console.log(`NFL season record: ${nflSeasonWins}W-${nflSeasonLosses}L-${nflSeasonPushes}P`);
+  } else {
+    nflSeasonWins = 0;
+    nflSeasonLosses = 0;
+    nflSeasonPushes = 0;
+    console.log("No NFL season record exists in Redis; initializing new 0W-0L-0P season");
   }
   await loadMlbDrafts();
   await loadOfficialMlb();
   seasonReady = true;
+  nflReady = true;
 }
 
 let redisSaveQueue: Promise<void> = Promise.resolve();
@@ -492,6 +541,7 @@ async function saveToRedisNow(sport: "MLB" | "NFL" | "BOTH") {
     console.log(`✅ Saved ${drafts.size} verified MLB drafts (legacy collection and season unchanged)`);
   }
   if (sport !== "MLB") {
+    if (!nflReady) throw new Error("Cannot save NFL records before a successful Redis load");
     const nflPredictionsObj = Object.fromEntries(nflPredictionStore);
     await redisSet("nfl_predictions", nflPredictionsObj);
     await redisSet("nfl_season", { wins: nflSeasonWins, losses: nflSeasonLosses, pushes: nflSeasonPushes });
